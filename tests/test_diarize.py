@@ -184,6 +184,104 @@ def test_a_moderate_resemblance_does_not_join_two_people():
     assert groups["room-3"] == "room-3"
 
 
+def test_a_named_room_does_not_chain_two_people_through_a_fragment():
+    """Jacob and Nick each spoke for minutes. A short bridge cleared 0.58
+    against both, and the chain made them one voice while two coughs kept
+    the cluster count above the five people who were named.
+    """
+    speakers = ["jacob", "bridge", "nick", "mike"]
+    durations = {"jacob": 400.0, "bridge": 8.0, "nick": 500.0, "mike": 200.0}
+    scores = {
+        frozenset(("jacob", "bridge")): 0.66,
+        frozenset(("bridge", "nick")): 0.61,
+        frozenset(("jacob", "nick")): 0.40,
+        frozenset(("jacob", "mike")): 0.10,
+        frozenset(("nick", "mike")): 0.12,
+        frozenset(("bridge", "mike")): 0.05,
+    }
+
+    def cosine(left, right):
+        return scores.get(frozenset((left, right)), 0.0)
+
+    groups = group_same_voices(
+        speakers, cosine, durations, keep_at_least=3
+    )
+    assert groups["bridge"] == groups["jacob"]
+    assert groups["nick"] == "nick"
+    assert groups["mike"] == "mike"
+
+
+def test_short_pieces_of_a_second_person_do_not_follow_the_bridge():
+    """Nick's speech came back as several pieces under thirty seconds.
+
+    Each piece cleared the bar against the bridge, and the bridge cleared
+    it against Jacob. Joining on that chain put Nick's words in Jacob's
+    mouth even though Nick never sounded like Jacob.
+    """
+    speakers = ["jacob", "bridge", "nick-a", "nick-b", "mike"]
+    durations = {
+        "jacob": 400.0,
+        "bridge": 8.0,
+        "nick-a": 20.0,
+        "nick-b": 22.0,
+        "mike": 200.0,
+    }
+    scores = {
+        frozenset(("jacob", "bridge")): 0.66,
+        frozenset(("bridge", "nick-a")): 0.64,
+        frozenset(("bridge", "nick-b")): 0.62,
+        frozenset(("nick-a", "nick-b")): 0.70,
+        frozenset(("jacob", "nick-a")): 0.30,
+        frozenset(("jacob", "nick-b")): 0.28,
+        frozenset(("jacob", "mike")): 0.10,
+        frozenset(("mike", "bridge")): 0.05,
+        frozenset(("mike", "nick-a")): 0.08,
+        frozenset(("mike", "nick-b")): 0.09,
+    }
+
+    def cosine(left, right):
+        return scores.get(frozenset((left, right)), 0.0)
+
+    groups = group_same_voices(speakers, cosine, durations, keep_at_least=2)
+    assert groups["bridge"] == groups["jacob"]
+    assert groups["nick-a"] == groups["nick-b"]
+    assert groups["nick-a"] != groups["jacob"]
+    assert groups["mike"] == "mike"
+
+
+def test_a_spare_long_voice_still_collapses_into_the_person_it_is():
+    """One person split in two may join when the room has a voice to spare.
+
+    The stronger pair goes first, so the real split is the one that uses
+    the spare slot. The weaker link between two other people does not.
+    """
+    speakers = ["jacob", "jacob-later", "nick", "mike"]
+    durations = {
+        "jacob": 400.0,
+        "jacob-later": 180.0,
+        "nick": 500.0,
+        "mike": 200.0,
+    }
+    scores = {
+        frozenset(("jacob", "jacob-later")): 0.72,
+        frozenset(("jacob", "nick")): 0.60,
+        frozenset(("jacob-later", "nick")): 0.59,
+        frozenset(("nick", "mike")): 0.20,
+        frozenset(("jacob", "mike")): 0.10,
+        frozenset(("jacob-later", "mike")): 0.08,
+    }
+
+    def cosine(left, right):
+        return scores.get(frozenset((left, right)), 0.0)
+
+    groups = group_same_voices(
+        speakers, cosine, durations, keep_at_least=3
+    )
+    assert groups["jacob-later"] == groups["jacob"] == "jacob"
+    assert groups["nick"] == "nick"
+    assert groups["mike"] == "mike"
+
+
 def test_a_short_fragment_is_folded_into_the_voice_it_sounds_like():
     spans = [
         SpeakerSpan(ROOM, 0.0, 30.0, "room-1"),
@@ -892,6 +990,71 @@ def test_listed_speakers_accepts_commas_and_newlines():
     assert records.listed_speakers(
         {"attendees": "Jacob, Bert\nTeddy,  Leanne "}
     ) == ["Jacob", "Bert", "Teddy", "Leanne"]
+
+
+def test_a_calendar_guest_copy_fills_names_and_companies(tmp_path):
+    pasted = (
+        "Adam McCarthy <amccarthy@zuora.com>, Ketan Kansara <kkansara@zuora.com>, "
+        "marsulit@heidihealth.com, Mavel Custodio <maryvel@heidihealth.com>, "
+        "Matt Watts <mattw@heidihealth.com>, Robert Gray <robgray@heidihealth.com>, "
+        "Tanya Kaye <tanyakaye@heidihealth.com>"
+    )
+    assert records.listed_speakers({"attendees": pasted}) == [
+        "Adam McCarthy",
+        "Ketan Kansara",
+        "marsulit@heidihealth.com",
+        "Mavel Custodio",
+        "Matt Watts",
+        "Robert Gray",
+        "Tanya Kaye",
+    ]
+    assert records.calendar_companies({"attendees": pasted}) == {
+        "Adam McCarthy": "Zuora",
+        "Ketan Kansara": "Zuora",
+        "marsulit@heidihealth.com": "Heidi Health",
+        "Mavel Custodio": "Heidi Health",
+        "Matt Watts": "Heidi Health",
+        "Robert Gray": "Heidi Health",
+        "Tanya Kaye": "Heidi Health",
+    }
+    path = tmp_path / "notes.json"
+    saved = records.write_notes(path, "m1", attendees=pasted)
+    assert saved["attendees"] == (
+        "Adam McCarthy, Ketan Kansara, marsulit@heidihealth.com, "
+        "Mavel Custodio, Matt Watts, Robert Gray, Tanya Kaye"
+    )
+    assert saved["companies"]["Mavel Custodio"] == "Heidi Health"
+    assert saved["companies"]["Adam McCarthy"] == "Zuora"
+
+
+def test_a_pasted_calendar_guest_list_counts_people_only():
+    # Copied from Google Calendar. The avatar ate the J, and the paste
+    # includes the organiser badge, a location chip, an email and the
+    # working-location prompt. The last line is the same people again.
+    pasted = (
+        "acob Ashhurst\n"
+        "Organizer\n"
+        "Set your working location\n"
+        "Adam McCarthy\n"
+        "Ketan Kansara\n"
+        "Office\n"
+        "marsulit@heidihealth.com\n"
+        "Mavel Custodio\n"
+        "Matt Watts\n"
+        "Robert, Jacob, Adam, Ketan, Mavel, Mar, Matt"
+    )
+    assert records.listed_speakers({"attendees": pasted}) == [
+        "Adam McCarthy",
+        "Ketan Kansara",
+        "Mavel Custodio",
+        "Matt Watts",
+        "Robert",
+        "Jacob",
+        "Mar",
+    ]
+    assert records.expected_diarized_speakers(
+        {"attendees": pasted}, {ROOM}, own_names=["Jacob"]
+    ) == 7
 
 
 def test_a_split_that_finds_a_second_person_replaces_one_merged_voice():

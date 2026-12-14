@@ -123,6 +123,10 @@ _STOPWORDS = {
     # fillers and discourse markers
     "yeah", "yep", "yes", "no", "nope", "nah", "ok", "okay", "alright",
     "right", "so", "and", "but", "or", "well", "um", "uh", "ah", "oh", "hmm",
+    # "Again, this was..." and "Hopefully, that's in line" open a turn the
+    # way a vocative does. They are not people. A room demo of Zuora also
+    # says "this is Zuora", which Whisper sometimes writes "Zora".
+    "again", "hopefully", "like", "many", "heyo", "zuora", "zora",
     "anyway", "however", "actually", "basically", "obviously", "sorry",
     "please", "thanks", "thank", "cheers", "sure", "cool", "nice", "great",
     "perfect", "awesome", "exactly", "absolutely", "definitely", "maybe",

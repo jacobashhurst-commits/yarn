@@ -364,6 +364,13 @@ def test_all_caps_names_are_not_detected():
         (MIC, "I spoke to Legal, Finance, do you know who owns it?"),
         (MIC, "Ops, Engineering, can you two sync on this?"),
         (MIC, "Thanks Everyone, that's a wrap."),
+        (ROOM, "Again, this was all done in one version."),
+        (ROOM, "Hopefully, that's in line with what we heard."),
+        (ROOM, "Like, how are we going to monetize that?"),
+        (ROOM, "Many, of the family members are already on it."),
+        (ROOM, "Heyo, who's joining from the room now?"),
+        (ROOM, "This is Zuora. So, welcome."),
+        (ROOM, "This is Zora. So, welcome. This is your homepage."),
     ],
 )
 def test_regression_false_positive_classes(channel, text):
@@ -535,6 +542,17 @@ def test_voice_separation_is_most_of_the_wait_not_a_sliver_at_the_end():
     # Ten minutes already done, eighty still in this step, twenty after.
     # About 9% of the meeting, not the old "voices start at 62%".
     assert meeting_percent(600, 4800, 1200, 0, 0, True) < 20
+
+
+def test_running_long_does_not_spend_the_steps_that_have_not_started():
+    # Halfway through the estimate is further along than the start, and
+    # an hour past the estimate is still the end of this step.
+    start = meeting_percent(600, 4800, 1200, 0, 0, True)
+    halfway = meeting_percent(600, 4800, 1200, 2400, 0, True)
+    done = meeting_percent(600, 4800, 1200, 4800, 0, True)
+    overrun = meeting_percent(600, 4800, 1200, 20000, 0, True)
+    assert start < halfway < done
+    assert overrun == done
 
 
 def test_a_new_mac_does_not_promise_voice_separation_faster_than_it_runs():

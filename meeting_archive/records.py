@@ -1069,6 +1069,139 @@ def read_notes(path: Path) -> dict:
         return {}
 
 
+# Chrome from a copied calendar event. None of these is a person, and
+# counting them told diarization the room held more voices than it did.
+_CALENDAR_CHROME = {
+    "organizer",
+    "organiser",
+    "office",
+    "guest",
+    "guests",
+    "accepted",
+    "declined",
+    "tentative",
+    "optional",
+    "awaiting",
+    "yes",
+    "no",
+    "maybe",
+    "needs action",
+    "set your working location",
+    "working location",
+    "join with google meet",
+    "google meet",
+}
+
+
+_GUEST_NAMED = re.compile(
+    r"^(?P<name>.+?)\s*<\s*(?P<email>[^<>\s]+@[^<>\s]+)\s*>$"
+)
+_GUEST_EMAIL = re.compile(r"^[^@\s,<>]+@[^@\s,<>]+$")
+# A second word inside a domain label. heidihealth.com is Heidi Health.
+# zuora.com stays Zuora, because nothing here is a tail of it.
+_COMPANY_TAILS = (
+    "healthcare",
+    "health",
+    "medical",
+    "clinic",
+    "pharma",
+    "capital",
+    "partners",
+    "software",
+    "systems",
+    "consulting",
+    "solutions",
+    "digital",
+    "energy",
+    "media",
+    "group",
+    "labs",
+    "tech",
+    "bank",
+    "global",
+)
+_MULTI_TLDS = ("com.au", "co.uk", "co.nz", "com.sg", "com.br", "co.jp")
+
+
+def company_from_email(email: str) -> str:
+    """The organisation in an email domain, as a person would write it."""
+    domain = email.split("@", 1)[-1].casefold().strip().strip(".")
+    label = domain
+    for suffix in _MULTI_TLDS:
+        if label.endswith("." + suffix):
+            label = label[: -(len(suffix) + 1)]
+            break
+    else:
+        if "." in label:
+            label = label.rsplit(".", 1)[0]
+    if "." in label:
+        label = label.rsplit(".", 1)[-1]
+    parts = _split_company_label(label)
+    return " ".join(part[:1].upper() + part[1:] for part in parts if part)
+
+
+def _split_company_label(label: str) -> list[str]:
+    if not label:
+        return []
+    if "-" in label or "_" in label:
+        return [part for part in re.split(r"[-_]+", label) if part]
+    for tail in _COMPANY_TAILS:
+        if label.endswith(tail) and len(label) > len(tail) + 2:
+            return [label[: -len(tail)], tail]
+    return [label]
+
+
+def parse_calendar_guests(text: str) -> list[tuple[str, str]] | None:
+    """Guests from a calendar copy, or None when this is an ordinary name list.
+
+    Google Calendar copies guests as ``Ada Lovelace <ada@acme.com>``, separated
+    by commas. A guest with no display name is the bare address. The company
+    is read from the domain.
+    """
+    raw = " ".join((text or "").split())
+    if "<" not in raw and "@" not in raw:
+        return None
+    guests: list[tuple[str, str]] = []
+    recognised = 0
+    for part in (piece.strip() for piece in raw.split(",")):
+        if not part:
+            continue
+        named = _GUEST_NAMED.match(part)
+        if named:
+            name = " ".join(named.group("name").split())
+            if name:
+                guests.append((name, company_from_email(named.group("email"))))
+                recognised += 1
+            continue
+        if _GUEST_EMAIL.match(part):
+            guests.append((part, company_from_email(part)))
+            recognised += 1
+            continue
+        guests.append((part, ""))
+    if recognised == 0:
+        return None
+    return guests
+
+
+def calendar_companies(notes: dict | None) -> dict[str, str]:
+    """Company by guest name, from a saved paste or from the attendees text."""
+    stored = (notes or {}).get("companies")
+    found: dict[str, str] = {}
+    if isinstance(stored, dict):
+        for key, value in stored.items():
+            name = str(key).strip()
+            company = str(value).strip()
+            if name and company:
+                found[name] = company
+    if found:
+        return found
+    guests = parse_calendar_guests(str((notes or {}).get("attendees") or ""))
+    for name, company in guests or []:
+        if name and company and name not in found:
+            found[name] = company
+    return found
+
+
 def listed_speakers(notes: dict | None) -> list[str]:
     """Names entered in the "Who spoke?" box, in display order.
 
@@ -1077,9 +1210,50 @@ def listed_speakers(notes: dict | None) -> list[str]:
     include every voice in the recording, including the user and anyone heard
     over a phone or video call. That makes the count useful to diarization
     without inventing a separate source of meeting truth.
+
+    A pasted calendar guest list is accepted. The avatar often clips the
+    first letter of the organiser, and the paste includes "Organizer",
+    "Office", a working-location prompt and email addresses. Those are not
+    voices. "Adam McCarthy" and a later "Adam" are one person.
     """
     raw = str((notes or {}).get("attendees") or "")
-    return [name.strip() for name in raw.replace("\n", ",").split(",") if name.strip()]
+    guests = parse_calendar_guests(raw)
+    if guests is not None:
+        return _one_entry_per_person([name for name, _company in guests if name])
+    parts = [name.strip() for name in raw.replace("\n", ",").split(",") if name.strip()]
+    kept = [name for name in parts if not _calendar_noise(name)]
+    return _one_entry_per_person(kept)
+
+
+def _calendar_noise(name: str) -> bool:
+    text = " ".join(name.split())
+    folded = text.casefold()
+    if "@" in folded or folded.startswith("http"):
+        return True
+    return folded in _CALENDAR_CHROME
+
+
+def _one_entry_per_person(names: list[str]) -> list[str]:
+    """Collapse a full name and its first name, and a calendar-clipped copy."""
+    firsts = [name.split()[0].casefold() for name in names]
+    clipped: set[int] = set()
+    for index, first in enumerate(firsts):
+        for other in firsts:
+            if other != first and other.endswith(first) and len(other) == len(first) + 1:
+                clipped.add(index)
+                break
+    names = [name for index, name in enumerate(names) if index not in clipped]
+    best: dict[str, str] = {}
+    order: list[str] = []
+    for name in names:
+        key = name.split()[0].casefold()
+        current = best.get(key)
+        if current is None:
+            best[key] = name
+            order.append(key)
+        elif len(name.split()) > len(current.split()):
+            best[key] = name
+    return [best[key] for key in order]
 
 
 def expected_diarized_speakers(
@@ -1177,6 +1351,20 @@ def write_notes(
     where an empty box deletes the note.
     """
     existing = read_notes(path)
+    companies = {
+        str(key): str(value).strip()
+        for key, value in (existing.get("companies") or {}).items()
+        if str(value).strip()
+    }
+    if attendees:
+        guests = parse_calendar_guests(attendees)
+        if guests:
+            attendees = ", ".join(
+                _one_entry_per_person([name for name, _company in guests if name])
+            )
+            for name, company in guests:
+                if name and company:
+                    companies[name] = company
     merged_speakers = dict(existing.get("speakers") or {})
     for key, value in (speakers or {}).items():
         text = str(value).strip()
@@ -1190,6 +1378,7 @@ def write_notes(
         # Blank input never wipes an earlier answer.
         "notes": notes or existing.get("notes", ""),
         "attendees": attendees or existing.get("attendees", ""),
+        "companies": companies,
         # The on-stop window leaves this out when the box is empty, and that
         # must not wipe a note. The transcript page sends the box itself,
         # including empty, which is how a note is deleted.

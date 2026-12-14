@@ -1385,6 +1385,48 @@ def test_refresh_grows_the_batch_when_another_meeting_arrives(cfg):
     assert status["detail"] == "Analysing speaker segments"
 
 
+def test_a_silent_stage_stays_fresh_without_rewriting_the_estimate():
+    """The menu hides a status file that stops changing. Separation cannot
+    change it from inside the model, so the clock is bumped on its own.
+    """
+    from meeting_archive.pipeline import touch_status_clock
+
+    data = {
+        "meeting_id": "2026-09-26T10-00-00",
+        "phase": "Identifying speakers",
+        "updated_epoch": 100,
+        "expected_s": 4000,
+        "stale_after_epoch": 200,
+        "eta": "About 1h left",
+    }
+    assert touch_status_clock(data, 5000, "2026-09-26T10-00-00", "Identifying speakers")
+    assert data["updated_epoch"] == 5000
+    assert data["stale_after_epoch"] == 5000 + 10000
+    assert data["eta"] == "About 1h left"
+    assert not touch_status_clock(
+        data, 6000, "2026-09-26T10-00-00", "Indexing for search"
+    )
+
+
+def test_a_closed_laptop_does_not_count_as_time_spent_on_the_step():
+    from meeting_archive.pipeline import touch_status_clock
+
+    data = {
+        "meeting_id": "2026-09-26T10-00-00",
+        "phase": "Identifying speakers",
+        "updated_epoch": 1_000,
+        "phase_started_epoch": 500,
+        "expected_s": 4000,
+    }
+    assert touch_status_clock(data, 1_020, "2026-09-26T10-00-00", "Identifying speakers")
+    assert data["phase_started_epoch"] == 500
+    asleep = 8 * 3600
+    assert touch_status_clock(
+        data, 1_020 + asleep, "2026-09-26T10-00-00", "Identifying speakers"
+    )
+    assert data["phase_started_epoch"] == 500 + asleep - 20
+
+
 def test_begin_work_counts_one_of_five_then_advances(cfg):
     from meeting_archive import queue as queue_mod
 

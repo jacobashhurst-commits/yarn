@@ -87,7 +87,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self.ma = ma
         self.meetingID = meetingID
         window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 460, height: 640),
+            contentRect: NSRect(x: 0, y: 0, width: 460, height: 680),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -144,7 +144,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             "Who was in it?",
             "Include yourself, and anyone on the phone or the video call.",
             peopleField,
-            placeholder: "separated by comma"
+            placeholder: "separated by comma",
+            footnote: "Or paste the guest list from the calendar."
         )
 
         let remember = notesSection()
@@ -202,7 +203,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         ])
     }
 
-    func section(_ title: String, _ hint: String, _ field: NSTextField, placeholder: String) -> NSView {
+    func section(
+        _ title: String,
+        _ hint: String,
+        _ field: NSTextField,
+        placeholder: String,
+        footnote: String = ""
+    ) -> NSView {
         let heading = label(title, size: 15, weight: .semibold, color: YarnColor.navy, mono: false)
         let detail = label(hint, size: 13, weight: .regular, color: YarnColor.slate, mono: false)
         detail.maximumNumberOfLines = 2
@@ -214,11 +221,18 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         field.translatesAutoresizingMaskIntoConstraints = false
         field.heightAnchor.constraint(equalToConstant: 28).isActive = true
 
+        var rows: [NSView] = [heading, detail, field]
+        if !footnote.isEmpty {
+            let note = label(footnote, size: 12, weight: .regular, color: YarnColor.slate, mono: false)
+            note.maximumNumberOfLines = 2
+            rows.append(note)
+        }
+
         let card = NSView()
         card.wantsLayer = true
         card.layer?.backgroundColor = YarnColor.cloud.cgColor
         card.layer?.cornerRadius = 12
-        let stack = NSStackView(views: [heading, detail, field])
+        let stack = NSStackView(views: rows)
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 6
@@ -292,6 +306,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             : NSFont.systemFont(ofSize: size, weight: weight)
         field.textColor = color
         field.maximumNumberOfLines = 1
+        field.isSelectable = false
         return field
     }
 

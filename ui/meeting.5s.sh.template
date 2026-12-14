@@ -245,6 +245,11 @@ time_percent() {
   [[ "$after" =~ ^[0-9]+$ ]] || after=0
   [[ "$elapsed" =~ ^[0-9]+$ ]] || elapsed=0
   if (( before + expected + after <= 0 )); then echo 0; return; fi
+  # No measured fraction. Past the estimate is "taking longer", not a claim
+  # that the steps still to come are already done.
+  if [[ "$indeterminate" == "true" ]] && (( expected > 0 && elapsed > expected )); then
+    elapsed=$expected
+  fi
   local left remain spent total value
   left="$(stage_left "$expected" "$elapsed" "$percent" "$indeterminate")"
   (( left < 0 )) && left=0
@@ -397,11 +402,14 @@ elif $processing; then
     whole="$(time_percent "$before_s" "$expected_s" "$after_s" "$phase_elapsed" "$percent" "$indeterminate")"
   else
     whole="$(overall_percent "$phase" "$percent" "$indeterminate" "$phase_elapsed" "$expected_s")"
+    # Only the fallback slices need a floor. The timed bar follows the
+    # estimate, and a saved high-water mark was pinning 93% while the
+    # time left kept falling.
+    whole="$(hold_percent "$proc_id" "$whole")"
   fi
   left_now="$(stage_left "$expected_s" "$phase_elapsed" "$percent" "$indeterminate")"
   live_eta="$(format_eta "$left_now" "$after_s" "$estimate_learned" "$indeterminate" "$percent")"
   [[ -n "$live_eta" ]] || live_eta="$proc_eta"
-  whole="$(hold_percent "$proc_id" "$whole")"
   menu_title "${frac:+$frac }${stage} ${whole}%"
 elif $paused; then
   menu_title "Paused"

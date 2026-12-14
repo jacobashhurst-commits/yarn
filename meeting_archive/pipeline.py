@@ -23,9 +23,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
+import subprocess
+import sys
 import tempfile
-import threading
 import time
 import wave
 from datetime import datetime
@@ -261,6 +263,9 @@ def meeting_percent(
 
     A fixed slice per step made voice separation, which is most of the wait,
     look nearly finished. The bar uses the same seconds as the time-left line.
+    A step with no measured fraction stops at the end of its own estimate.
+    Minutes past that are "taking longer", not progress through the steps
+    that have not started.
     """
     before_s = max(0.0, float(before_s))
     expected_s = max(0.0, float(expected_s))
@@ -268,6 +273,8 @@ def meeting_percent(
     elapsed = max(0.0, float(elapsed))
     if before_s <= 0 and expected_s <= 0 and after_s <= 0:
         return 0
+    if indeterminate and expected_s > 0:
+        elapsed = min(elapsed, expected_s)
     left = stage_seconds_left(expected_s, elapsed, int(percent), indeterminate)
     if left < 0:
         left = 0.0
@@ -372,6 +379,92 @@ def _expected_after(cfg: Config, job, phase: str, meeting_s: float) -> float:
             continue
         total += metrics.expected_wall_s(cfg, stage, meeting_s)[0]
     return total
+
+
+# How often the status clock is rewritten, and how long a gap has to be
+# before it counts as the laptop sleeping rather than a late tick.
+_STATUS_PULSE_S = 20
+_STATUS_SLEEP_GAP_S = 90
+
+
+def touch_status_clock(data: dict, now: int, meeting_id: str, phase: str) -> bool:
+    """Keep a long stage visible. False when the file has moved on.
+
+    Speaker separation does not return to Python until the recording is
+    done, so nothing inside that call can rewrite the status. The menu
+    hides a file that has sat still for a few hours, which is what a
+    closed laptop does to an otherwise healthy run. The hours asleep are
+    not hours of work, so the step's start moves forward by the same gap.
+    """
+    if data.get("meeting_id") != meeting_id or data.get("phase") != phase:
+        return False
+    try:
+        previous = int(data.get("updated_epoch") or 0)
+    except (TypeError, ValueError):
+        previous = 0
+    gap = now - previous if previous else 0
+    if gap > _STATUS_SLEEP_GAP_S:
+        try:
+            started = int(data.get("phase_started_epoch") or 0)
+        except (TypeError, ValueError):
+            started = 0
+        if started > 0:
+            data["phase_started_epoch"] = started + gap - _STATUS_PULSE_S
+    data["updated_epoch"] = now
+    try:
+        expected = int(data.get("expected_s") or 0)
+    except (TypeError, ValueError):
+        expected = 0
+    data["stale_after_epoch"] = now + max(7200, int(expected * 2.5))
+    return True
+
+
+def status_pulse(path: str, meeting_id: str, phase: str, parent_pid: int) -> None:
+    """Rewrite the status clock until the stage ends or the watcher exits."""
+    import os
+    import time
+
+    status = Path(path)
+    while True:
+        time.sleep(_STATUS_PULSE_S)
+        if os.getppid() != parent_pid:
+            return
+        try:
+            data = json.loads(status.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not touch_status_clock(data, int(time.time()), meeting_id, phase):
+            return
+        records.write_json_atomic(status, data)
+
+
+def _start_status_pulse(cfg: Config, meeting_id: str, phase: str) -> subprocess.Popen:
+    """A child process, because the diarizer holds the GIL for the whole file."""
+    return subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from meeting_archive.pipeline import status_pulse; "
+            "status_pulse(sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]))",
+            str(cfg.processing_status),
+            meeting_id,
+            phase,
+            str(os.getpid()),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _stop_status_pulse(pulse: subprocess.Popen | None) -> None:
+    if pulse is None or pulse.poll() is not None:
+        return
+    pulse.terminate()
+    try:
+        pulse.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pulse.kill()
 
 
 def _clear_processing_status(cfg: Config, meeting_id: str) -> None:
@@ -1056,6 +1149,7 @@ def rediarize(
         "automatic speaker count",
         indeterminate=True,
     )
+    pulse = _start_status_pulse(cfg, meeting_id, "Identifying speakers")
     try:
         spans: list[SpeakerSpan] = []
         for channel, path in targets:
@@ -1066,6 +1160,9 @@ def rediarize(
                     expected_speakers=expected_speakers,
                 )
             )
+    finally:
+        _stop_status_pulse(pulse)
+    try:
 
         target_channels = {channel for channel, _ in targets}
         for segment in transcript.segments:
@@ -2131,22 +2228,8 @@ def _diarize_channels(
             expected_speakers,
         )
 
-    stop_heartbeat = threading.Event()
     owner = status_meeting_id or manifest.meeting_id
-
-    def _beat() -> None:
-        while not stop_heartbeat.wait(60.0):
-            _processing_status(
-                cfg,
-                owner,
-                "Identifying speakers",
-                0,
-                "Analysing speaker segments",
-                indeterminate=True,
-            )
-
-    heartbeat = threading.Thread(target=_beat, name="diarize-heartbeat", daemon=True)
-    heartbeat.start()
+    pulse = _start_status_pulse(cfg, owner, "Identifying speakers")
 
     spans: list[SpeakerSpan] = []
     try:
@@ -2165,8 +2248,7 @@ def _diarize_channels(
         log.exception("diarization failed, continuing without speakers")
         return [], f"diarization failed: {exc}"
     finally:
-        stop_heartbeat.set()
-        heartbeat.join(timeout=1.0)
+        _stop_status_pulse(pulse)
 
     assigned = assign_speakers(
         segments, spans, min_participant_s=cfg.diarize.min_participant_s

@@ -1184,7 +1184,13 @@ def other_listed_name(
 def identify_payload(cfg: Config, meeting_id: str) -> dict[str, Any]:
     """Everything the identify window needs for one meeting, as JSON-able data."""
     from . import models
-    from .records import Transcript, listed_speakers, read_notes, speaker_roster
+    from .records import (
+        Transcript,
+        calendar_companies,
+        listed_speakers,
+        read_notes,
+        speaker_roster,
+    )
 
     transcript = Transcript.read(cfg.transcript_json(meeting_id))
     notes = read_notes(cfg.notes_json(meeting_id))
@@ -1269,6 +1275,28 @@ def identify_payload(cfg: Config, meeting_id: str) -> dict[str, Any]:
     for name in (*attendees, *known):
         if name.casefold() not in {n.casefold() for n in names}:
             names.append(name)
+    guest_companies = {
+        name.casefold(): company for name, company in calendar_companies(notes).items()
+    }
+    people = []
+    seen_people: set[str] = set()
+    for person in library:
+        if not is_real_name(person.name):
+            continue
+        company = person.company or guest_companies.get(person.name.casefold(), "")
+        people.append(
+            {"name": person.name, "title": person.title, "company": company}
+        )
+        seen_people.add(person.name.casefold())
+    for name in attendees:
+        key = name.casefold()
+        if key in seen_people:
+            continue
+        company = guest_companies.get(key, "")
+        if not company:
+            continue
+        people.append({"name": name, "title": "", "company": company})
+        seen_people.add(key)
     wearer, wearer_at = wearer_for_confirmation(cfg, transcript)
     return {
         "meeting_id": meeting_id,
@@ -1277,15 +1305,7 @@ def identify_payload(cfg: Config, meeting_id: str) -> dict[str, Any]:
         "wearer": wearer,
         "wearer_at": round(wearer_at, 3),
         "names": names,
-        "people": [
-            {
-                "name": person.name,
-                "title": person.title,
-                "company": person.company,
-            }
-            for person in library
-            if is_real_name(person.name)
-        ],
+        "people": people,
         "voices": voices,
     }
 

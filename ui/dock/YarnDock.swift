@@ -817,8 +817,9 @@ final class Panel: NSObject, NSApplicationDelegate, NSWindowDelegate {
         YarnSettings.show(paths: paths)
     }
 
-    /// One fill for the whole meeting. A stage with no measured fraction
-    /// creeps forward inside its own slice, and the number never goes back.
+    /// One fill for the whole meeting. With timings, the number is the
+    /// estimate itself, so a corrected clock can move it. The fallback
+    /// slices have no timings and must not jump backward.
     func forwardPercent(
         meeting: String,
         before: Int,
@@ -833,9 +834,8 @@ final class Panel: NSObject, NSApplicationDelegate, NSWindowDelegate {
             barMeeting = meeting
             barFloor = 0
         }
-        let value: Int
         if before > 0 || expected > 0 || after > 0 {
-            value = meetingPercent(
+            return meetingPercent(
                 before: before,
                 expected: expected,
                 after: after,
@@ -843,19 +843,18 @@ final class Panel: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 stage: stage,
                 indeterminate: !measured
             )
-        } else {
-            let (start, end) = phaseBand(phase)
-            let span = max(1, end - start)
-            let inner: Double
-            if measured {
-                inner = Double(min(100, max(0, stage))) / 100
-            } else if expected > 0 {
-                inner = min(0.92, Double(elapsed) / Double(expected))
-            } else {
-                inner = min(0.9, Double(elapsed) / 40)
-            }
-            value = start + Int((Double(span) * inner).rounded())
         }
+        let (start, end) = phaseBand(phase)
+        let span = max(1, end - start)
+        let inner: Double
+        if measured {
+            inner = Double(min(100, max(0, stage))) / 100
+        } else if expected > 0 {
+            inner = min(0.92, Double(elapsed) / Double(expected))
+        } else {
+            inner = min(0.9, Double(elapsed) / 40)
+        }
+        let value = start + Int((Double(span) * inner).rounded())
         barFloor = max(barFloor, min(99, value))
         return barFloor
     }
@@ -929,12 +928,16 @@ private func meetingPercent(
     before: Int, expected: Int, after: Int, elapsed: Int, stage: Int, indeterminate: Bool
 ) -> Int {
     if before <= 0 && expected <= 0 && after <= 0 { return 0 }
+    var used = elapsed
+    if indeterminate, expected > 0, used > expected {
+        used = expected
+    }
     var left = stageSecondsLeft(
-        expected: expected, elapsed: elapsed, percent: stage, indeterminate: indeterminate
+        expected: expected, elapsed: used, percent: stage, indeterminate: indeterminate
     )
     if left < 0 { left = 0 }
     let remain = max(0, left) + max(0, after)
-    let spent = max(0, before) + max(0, elapsed)
+    let spent = max(0, before) + max(0, used)
     let total = spent + remain
     if total <= 0 { return 0 }
     var value = Int((Double(spent) * 100 / Double(total)).rounded())

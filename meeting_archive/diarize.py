@@ -72,6 +72,14 @@ MIN_NOTABLE_SPEAKER_S = 10.0
 # person split: a third fragment is rarely anyone's single closest voice.
 SAME_VOICE_COSINE = 0.58
 
+# A stretch this long is a person, not a fragment of one. Same-voice merging
+# may still attach a shorter piece to that person. It may not join two of
+# these when the meeting already has as many as were named: a fragment that
+# clears the cosine against both would otherwise chain two different people
+# into one voice. Thirty seconds is past the ten-second fragment fold and
+# short of a second speaker who only introduced themselves.
+KEPT_PERSON_S = 30.0
+
 # sherpa's distance cut. Smaller means more clusters. 0.9, the cautious
 # setting, still glued two different people on a 47s headphone recording
 # into one voice: their embeddings sat just under that distance. 0.5 is
@@ -234,8 +242,14 @@ class Diarizer:
             samples,
             sample_rate,
             channel,
+            keep_at_least=expected_speakers or None,
         )
-        found = substantive_voices(spans)
+        # Blips of a few seconds are not the people who were named. Counting
+        # them made a meeting of five look fully separated when two of the
+        # six clusters were coughs and two real people had been joined.
+        found = substantive_voices(
+            spans, min_speaking_s=self.config.short_voice_fold_s
+        )
         if expected_speakers and found < expected_speakers:
             # One spare cluster. Exact N spent a slot on a sub-2s outlier and
             # hid a real person; N+1 recovers them, and the outlier is dropped
@@ -249,6 +263,7 @@ class Diarizer:
                 samples,
                 sample_rate,
                 channel,
+                keep_at_least=expected_speakers,
             )
             cleaned = drop_tiny_extra_cluster(over, expected_speakers)
             spans = choose_richer_split(spans, cleaned if cleaned is not None else over)
@@ -269,6 +284,7 @@ class Diarizer:
                 samples,
                 sample_rate,
                 channel,
+                keep_at_least=expected_speakers or None,
             )
             spans = choose_richer_split(spans, alt)
 
@@ -294,9 +310,16 @@ class Diarizer:
         samples,
         sample_rate: int,
         channel: str,
+        keep_at_least: int | None = None,
     ) -> list[SpeakerSpan]:
         before = len({span.speaker for span in spans})
-        spans = merge_same_voices(spans, samples, sample_rate, self.config)
+        spans = merge_same_voices(
+            spans,
+            samples,
+            sample_rate,
+            self.config,
+            keep_at_least=keep_at_least,
+        )
         after = len({span.speaker for span in spans})
         if after < before:
             log.info(
@@ -644,6 +667,8 @@ def group_same_voices(
     cosine,
     durations: dict[str, float],
     threshold: float = SAME_VOICE_COSINE,
+    keep_at_least: int | None = None,
+    person_s: float = KEPT_PERSON_S,
 ) -> dict[str, str]:
     """Map every speaker to the longer member of the same voice.
 
@@ -652,8 +677,21 @@ def group_same_voices(
     key is the longer stretch, so a name already stored on it still applies.
     A score under the threshold never joins, which is what stops two
     different people who both vaguely resemble a third from becoming one.
+
+    ``keep_at_least`` is the number of people named for the meeting. Two
+    groups join only when those two groups themselves clear the bar. A
+    fragment that sounds a little like both cannot chain two people into
+    one voice, including when the second person arrives as several short
+    pieces. Two stretches that have each already lasted ``person_s`` are
+    also left apart once that many such stretches remain. A shorter
+    fragment can still join the person it actually matches. The strongest
+    pairs are joined first, so a person who was split in two collapses
+    before a weaker link spends the spare slot.
     """
     parent = {speaker: speaker for speaker in speakers}
+    # Duration of the component, kept on the root. The root itself stays the
+    # speaker who talked longest, which is what a saved name is stored against.
+    mass = {speaker: float(durations.get(speaker, 0.0)) for speaker in speakers}
 
     def find(speaker: str) -> str:
         while parent[speaker] != speaker:
@@ -661,19 +699,45 @@ def group_same_voices(
             speaker = parent[speaker]
         return speaker
 
+    def people() -> int:
+        roots = {find(speaker) for speaker in speakers}
+        return sum(1 for root in roots if mass[root] >= person_s)
+
     def union(left: str, right: str) -> None:
         left_root, right_root = find(left), find(right)
         if left_root == right_root:
             return
+        if keep_at_least:
+            # The pair that cleared the bar may be a fragment inside one
+            # group and a fragment inside the other. Once the meeting has
+            # named its people, those two groups join only if they themselves
+            # sound alike. This is the rule that failed for Jacob and Nick:
+            # a few seconds in the middle cleared 0.58 against both, and
+            # every later piece of Nick followed that bridge onto Jacob.
+            if cosine(left_root, right_root) < threshold:
+                return
+            if (
+                mass[left_root] >= person_s
+                and mass[right_root] >= person_s
+                and people() <= keep_at_least
+            ):
+                return
         if durations.get(left_root, 0.0) < durations.get(right_root, 0.0):
             parent[left_root] = right_root
+            mass[right_root] += mass[left_root]
         else:
             parent[right_root] = left_root
+            mass[left_root] += mass[right_root]
 
-    for index, left in enumerate(speakers):
-        for right in speakers[index + 1 :]:
-            if cosine(left, right) >= threshold:
-                union(left, right)
+    pairs = [
+        (left, right, cosine(left, right))
+        for index, left in enumerate(speakers)
+        for right in speakers[index + 1 :]
+    ]
+    pairs.sort(key=lambda item: item[2], reverse=True)
+    for left, right, score in pairs:
+        if score >= threshold:
+            union(left, right)
     return {speaker: find(speaker) for speaker in speakers}
 
 
@@ -682,11 +746,14 @@ def merge_same_voices(
     samples,
     sample_rate: int,
     config: DiarizeConfig,
+    keep_at_least: int | None = None,
 ) -> list[SpeakerSpan]:
     """Collapse clusters that are the same person, keeping their speaker key.
 
     Speaker keys are not renumbered, so a name already stored against a track
     still points at that voice. Embedding failure leaves the spans unchanged.
+    ``keep_at_least`` is how many people were named. Two long voices are not
+    collapsed once that many remain.
     """
     durations = _speaker_durations(spans)
     speakers = [speaker for speaker, total in durations.items() if total >= 1.5]
@@ -706,7 +773,9 @@ def merge_same_voices(
     def cosine(left: str, right: str) -> float:
         return _cosine(vectors[left], vectors[right])
 
-    mapping = group_same_voices(list(vectors), cosine, durations)
+    mapping = group_same_voices(
+        list(vectors), cosine, durations, keep_at_least=keep_at_least
+    )
     if all(speaker == root for speaker, root in mapping.items()):
         return spans
     merged: list[SpeakerSpan] = []

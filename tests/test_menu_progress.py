@@ -86,3 +86,35 @@ def test_the_menu_counts_the_whole_meeting_the_same_way():
         "true",
         "0",
     ) == "Taking longer than usual, then about 10m"
+
+
+def test_running_past_the_estimate_does_not_raise_the_meeting_percent():
+    at_estimate = _timed(
+        'time_percent "$1" "$2" "$3" "$4" "$5" "$6"',
+        "600",
+        "4800",
+        "1200",
+        "4800",
+        "0",
+        "true",
+    )
+    overrun = _timed(
+        'time_percent "$1" "$2" "$3" "$4" "$5" "$6"',
+        "600",
+        "4800",
+        "1200",
+        "20000",
+        "0",
+        "true",
+    )
+    halfway = _timed(
+        'time_percent "$1" "$2" "$3" "$4" "$5" "$6"',
+        "600",
+        "4800",
+        "1200",
+        "2400",
+        "0",
+        "true",
+    )
+    assert int(halfway) < int(at_estimate)
+    assert overrun == at_estimate
